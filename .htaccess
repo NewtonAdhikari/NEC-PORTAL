@@ -1,0 +1,18 @@
+# NEC PREP - root .htaccess for shared hosting (InfinityFree etc.)
+# index.php sits in the document root; all other code folders are protected.
+
+Options -Indexes
+
+# Block direct web access to application internals
+RewriteEngine On
+RewriteRule ^(app|config|database|storage|views|routes|tests)(/|$) - [F,L]
+
+# Never expose secrets or docs
+<FilesMatch "\.(env|sql|log|md|csv|sh|ini)$">
+    Require all denied
+</FilesMatch>
+
+# Front controller: route every non-existing file/directory to index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^(.*)$ index.php [QSA,L]
