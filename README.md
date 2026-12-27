@@ -491,13 +491,13 @@ Example local configuration:
 APP_NAME="NEC PREP"
 APP_ENV=development
 APP_DEBUG=true
-APP_URL=http://localhost/nec-preparation-platform
+APP_URL=xxxxx
 
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_NAME=nec_prep
-DB_USER=root
-DB_PASS=
+DB_HOST=xxxxx
+DB_PORT=xxxx
+DB_NAME=xxxxx
+DB_USER=xxxx
+DB_PASS=xxxx
 ```
 
 For production, use the database credentials supplied by your hosting provider.
