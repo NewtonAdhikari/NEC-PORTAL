@@ -17,6 +17,15 @@
         </div>
         <button class="btn btn-primary btn-block btn-lg" type="submit">Login</button>
         <p class="form-hint mt-2 text-center">Accounts are created by your administrator. No public registration.</p>
-        <p class="form-hint text-center"><a href="<?= e(url('/login/admin')) ?>">Are you an administrator?</a></p>
+        <div class="text-center">
+    		<p class="form-hint">Forgot your password? Contact the administrator.</p>
+  			  <a href="mailto:dev@newtonadhikari.cc.cd?subject=Student%20Password%20Reset%20Request"
+ 			      class="btn btn-outline-primary btn-sm">
+ 		       <i class="fas fa-envelope"></i> Request Password Reset
+  			  </a>
+  		   <p class="form-hint mt-2">
+    	    <small>Support: dev@newtonadhikari.cc.cd</small>
+   		   </p>
+		</div>
     </form>
 </div>
