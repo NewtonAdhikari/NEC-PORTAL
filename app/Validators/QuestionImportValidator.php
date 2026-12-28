@@ -1,88 +1,337 @@
 <?php
-declare(strict_types=1);
-
 namespace App\Validators;
 
 use App\Core\Database;
-use App\Models\QuestionOption;
 
-/**
- * Row-level validation for CSV/XLSX question imports.
- * Nothing is imported silently: invalid rows are reported individually.
- */
-final class QuestionImportValidator
+class QuestionImportValidator
 {
-    public const REQUIRED_COLUMNS = [
-        'chapter_code', 'unit_number', 'question_text', 'option_a', 'option_b', 'option_c', 'option_d',
-        'correct_answer', 'difficulty',
+    private const REQUIRED_COLUMNS = [
+        'chapter_code',
+        'unit_number',
+        'question_text',
+        'option_a',
+        'option_b',
+        'option_c',
+        'option_d',
+        'correct_answer',
+        'difficulty',
     ];
-    public const OPTIONAL_COLUMNS = ['topic_title', 'marks', 'negative_marks', 'explanation'];
 
-    public static function headerValid(array $header): bool
+    private const OPTIONAL_COLUMNS = [
+        'topic_title',
+        'marks',
+        'negative_marks',
+        'explanation',
+    ];
+
+    /**
+     * Normalize spreadsheet column names.
+     */
+    private static function normalizeHeader(string $header): string
     {
-        $header = array_map(fn($h) => strtolower(trim((string) $h)), $header);
-        foreach (self::REQUIRED_COLUMNS as $col) {
-            if (!in_array($col, $header, true)) return false;
+        // Remove UTF-8 BOM.
+        $header = preg_replace('/^\xEF\xBB\xBF/', '', $header);
+
+        $header = strtolower(trim((string) $header));
+
+        // Convert spaces and hyphens to underscores.
+        $header = preg_replace('/[\s\-]+/', '_', $header);
+
+        return (string) $header;
+    }
+
+    /**
+     * Convert a spreadsheet row into an associative array.
+     */
+    public static function normalizeRow(
+        array $headers,
+        array $row
+    ): array {
+        $normalized = [];
+
+        foreach ($headers as $index => $header) {
+            $key = self::normalizeHeader((string) $header);
+
+            if ($key === '') {
+                continue;
+            }
+
+            $normalized[$key] = isset($row[$index])
+                ? trim((string) $row[$index])
+                : '';
         }
+
+        return $normalized;
+    }
+
+    /**
+     * Validate spreadsheet headers.
+     */
+    public static function headerValid(array $headers): bool
+    {
+        $normalizedHeaders = array_map(
+            static function ($header) {
+                return self::normalizeHeader((string) $header);
+            },
+            $headers
+        );
+
+        foreach (self::REQUIRED_COLUMNS as $column) {
+            if (!in_array($column, $normalizedHeaders, true)) {
+                return false;
+            }
+        }
+
         return true;
     }
 
     /**
-     * Validate one data row.
-     * @return array{ok: bool, error: ?string, data: ?array}
+     * Return missing required headers.
      */
-    public static function validateRow(array $row, int $rowNumber): array
+    public static function missingHeaders(array $headers): array
     {
-        $get = fn($k) => trim((string) ($row[$k] ?? ''));
+        $normalizedHeaders = array_map(
+            static function ($header) {
+                return self::normalizeHeader((string) $header);
+            },
+            $headers
+        );
+
+        return array_values(
+            array_diff(
+                self::REQUIRED_COLUMNS,
+                $normalizedHeaders
+            )
+        );
+    }
+
+    /**
+     * Validate one imported question.
+     */
+    public static function validateRow(
+        array $row,
+        int $rowNumber = 0
+    ): array {
+        /*
+         * Normalize incoming keys.
+         */
+        $normalizedRow = [];
+
+        foreach ($row as $key => $value) {
+            $normalizedKey = self::normalizeHeader((string) $key);
+
+            $normalizedRow[$normalizedKey] = is_scalar($value)
+                ? trim((string) $value)
+                : '';
+        }
+
+        $get = static function (string $key) use ($normalizedRow): string {
+            return trim((string) ($normalizedRow[$key] ?? ''));
+        };
+
+        /*
+         * 1. Validate required fields.
+         */
+        foreach (self::REQUIRED_COLUMNS as $column) {
+            if ($get($column) === '') {
+                return self::err(
+                    $rowNumber,
+                    "The {$column} field is required."
+                );
+            }
+        }
+
         $chapterCode = $get('chapter_code');
         $unitNumber = $get('unit_number');
         $questionText = $get('question_text');
 
-        if ($questionText === '') return self::err($rowNumber, 'question_text is empty.');
-        if (mb_strlen($questionText) > 5000) return self::err($rowNumber, 'question_text exceeds 5000 characters.');
+        /*
+         * 2. Validate question text.
+         */
+        if (function_exists('mb_strlen')) {
+            $questionLength = mb_strlen($questionText);
+        } else {
+            $questionLength = strlen($questionText);
+        }
 
-        $chapter = Database::fetch('SELECT id, title FROM chapters WHERE code = ? OR title = ? LIMIT 1', [$chapterCode, $chapterCode]);
-        if (!$chapter) return self::err($rowNumber, "Chapter '{$chapterCode}' not found. Create it first or fix the code.");
-        if ($unitNumber === '') return self::err($rowNumber, 'unit_number is empty.');
+        if ($questionLength < 5) {
+            return self::err(
+                $rowNumber,
+                'Question text must contain at least 5 characters.'
+            );
+        }
 
-        $unit = Database::fetch(
-            'SELECT id, title FROM units WHERE chapter_id = ? AND (unit_number = ? OR title = ?) LIMIT 1',
-            [$chapter['id'], $unitNumber, $unitNumber]
+        /*
+         * 3. Find chapter.
+         */
+        $chapter = Database::fetch(
+            'SELECT id, title
+             FROM chapters
+             WHERE code = ? OR title = ?
+             LIMIT 1',
+            [$chapterCode, $chapterCode]
         );
-        if (!$unit) return self::err($rowNumber, "Unit '{$unitNumber}' not found in chapter '{$chapterCode}'.");
 
+        if (!$chapter) {
+            return self::err(
+                $rowNumber,
+                "Chapter '{$chapterCode}' was not found."
+            );
+        }
+
+        /*
+         * 4. Find unit belonging to the chapter.
+         *
+         * Matches either unit_number or unit title.
+         */
+        $unit = Database::fetch(
+            'SELECT id, title
+             FROM units
+             WHERE chapter_id = ?
+               AND (
+                    CAST(unit_number AS CHAR) = ?
+                    OR title = ?
+               )
+             LIMIT 1',
+            [
+                (int) $chapter['id'],
+                $unitNumber,
+                $unitNumber,
+            ]
+        );
+
+        if (!$unit) {
+            return self::err(
+                $rowNumber,
+                "Unit '{$unitNumber}' was not found in chapter '{$chapterCode}'."
+            );
+        }
+
+        /*
+         * 5. Find optional topic.
+         */
         $topicId = null;
         $topicTitle = $get('topic_title');
+
         if ($topicTitle !== '') {
-            $topic = Database::fetch('SELECT id FROM syllabus_topics WHERE unit_id = ? AND title = ? LIMIT 1', [$unit['id'], $topicTitle]);
-            if (!$topic) return self::err($rowNumber, "Topic '{$topicTitle}' not found in unit '{$unitNumber}'.");
+            $topic = Database::fetch(
+                'SELECT id
+                 FROM topics
+                 WHERE unit_id = ?
+                   AND title = ?
+                 LIMIT 1',
+                [
+                    (int) $unit['id'],
+                    $topicTitle,
+                ]
+            );
+
+            if (!$topic) {
+                return self::err(
+                    $rowNumber,
+                    "Topic '{$topicTitle}' was not found in the selected unit."
+                );
+            }
+
             $topicId = (int) $topic['id'];
         }
 
-        $options = [];
-        foreach (['a', 'b', 'c', 'd'] as $k) {
-            $text = $get('option_' . $k);
-            if ($text === '') return self::err($rowNumber, "Option {$k} is empty.");
-            $options[$k] = $text;
+        /*
+         * 6. Validate four options.
+         */
+        $options = [
+            'a' => $get('option_a'),
+            'b' => $get('option_b'),
+            'c' => $get('option_c'),
+            'd' => $get('option_d'),
+        ];
+
+        foreach ($options as $key => $value) {
+            if ($value === '') {
+                return self::err(
+                    $rowNumber,
+                    'Option ' . strtoupper($key) . ' cannot be empty.'
+                );
+            }
         }
 
+        /*
+         * 7. Validate correct answer.
+         */
         $correct = strtolower($get('correct_answer'));
+
         if (!in_array($correct, ['a', 'b', 'c', 'd'], true)) {
-            return self::err($rowNumber, "correct_answer must be one of a, b, c, d (got '{$correct}').");
+            return self::err(
+                $rowNumber,
+                'Correct answer must be A, B, C, or D.'
+            );
         }
 
+        /*
+         * 8. Validate difficulty.
+         */
         $difficulty = strtolower($get('difficulty'));
+
         if (!in_array($difficulty, ['easy', 'medium', 'hard'], true)) {
-            return self::err($rowNumber, "difficulty must be easy, medium or hard (got '{$difficulty}').");
+            return self::err(
+                $rowNumber,
+                'Difficulty must be easy, medium, or hard.'
+            );
         }
 
-        $marks = $get('marks') !== '' ? (float) $get('marks') : 1.0;
-        $negativeMarks = $get('negative_marks') !== '' ? (float) $get('negative_marks') : 0.0;
-        if ($marks <= 0) return self::err($rowNumber, 'marks must be greater than zero.');
-        if ($negativeMarks < 0 || $negativeMarks > $marks) return self::err($rowNumber, 'negative_marks must be between 0 and marks.');
+        /*
+         * 9. Validate marks.
+         */
+        $marksValue = $get('marks');
+        $negativeValue = $get('negative_marks');
 
+        $marks = ($marksValue === '') ? 1.0 : $marksValue;
+        $negativeMarks = ($negativeValue === '') ? 0.0 : $negativeValue;
+
+        if (!is_numeric($marks)) {
+            return self::err(
+                $rowNumber,
+                'Marks must be a valid number.'
+            );
+        }
+
+        if (!is_numeric($negativeMarks)) {
+            return self::err(
+                $rowNumber,
+                'Negative marks must be a valid number.'
+            );
+        }
+
+        $marks = (float) $marks;
+        $negativeMarks = (float) $negativeMarks;
+
+        if ($marks <= 0) {
+            return self::err(
+                $rowNumber,
+                'Marks must be greater than zero.'
+            );
+        }
+
+        if ($negativeMarks < 0) {
+            return self::err(
+                $rowNumber,
+                'Negative marks cannot be less than zero.'
+            );
+        }
+
+        if ($negativeMarks > $marks) {
+            return self::err(
+                $rowNumber,
+                'Negative marks cannot exceed the question marks.'
+            );
+        }
+
+        /*
+         * 10. Return validated question data.
+         */
         return [
-            'ok' => true, 'error' => null,
+            'ok' => true,
+            'error' => null,
             'data' => [
                 'chapter_id' => (int) $chapter['id'],
                 'unit_id' => (int) $unit['id'],
@@ -98,18 +347,41 @@ final class QuestionImportValidator
         ];
     }
 
-    /** Exact duplicate detection within the existing bank. */
+    /**
+     * Check whether a question already exists.
+     */
     public static function isDuplicate(array $data): bool
     {
         $existing = Database::fetch(
-            'SELECT id FROM questions WHERE chapter_id = ? AND unit_id = ? AND question_text = ? LIMIT 1',
-            [$data['chapter_id'], $data['unit_id'], $data['question_text']]
+            'SELECT id
+             FROM questions
+             WHERE chapter_id = ?
+               AND unit_id = ?
+               AND question_text = ?
+             LIMIT 1',
+            [
+                $data['chapter_id'],
+                $data['unit_id'],
+                $data['question_text'],
+            ]
         );
-        return $existing !== null;
+
+        return $existing !== null && $existing !== false;
     }
 
-    private static function err(int $rowNumber, string $message): array
-    {
-        return ['ok' => false, 'error' => "Row {$rowNumber}: {$message}", 'data' => null];
+    /**
+     * Return a standardized validation error.
+     */
+    private static function err(
+        int $rowNumber,
+        string $message
+    ): array {
+        return [
+            'ok' => false,
+            'error' => $rowNumber > 0
+                ? "Row {$rowNumber}: {$message}"
+                : $message,
+            'data' => null,
+        ];
     }
 }
